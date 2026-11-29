@@ -28,7 +28,9 @@ pub struct MountCfg {
     /// Where the unified filesystem is mounted (what MediaMTX writes to / players read from).
     pub path: PathBuf,
     pub allow_other: bool,
-    /// FUSE worker threads.
+    /// FUSE worker threads. They only run RAM work: anything that waits on a
+    /// destination (stat, listing, reads, deletes, copy-up) is answered from
+    /// tokio tasks or the blocking pool, so 16 is plenty.
     pub threads: usize,
     /// Only these extensions can be created (case-insensitive). Empty = anything.
     pub allowed_extensions: Vec<String>,

@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle as Rt;
 
 use crate::config::MountCfg;
-use crate::loc::Loc;
+use crate::loc::{Listing, Loc};
 use crate::master::Core;
 use crate::proto::{Entry, Kind, NodeError};
 use crate::ram::{DirInfo, Lookup, RamFile};
@@ -116,7 +116,12 @@ enum Res {
     Dest(Loc),
 }
 
-pub struct SpillFs {
+/// The filesystem state. FUSE threads hold it through `SpillFs`; operations
+/// that must wait on a destination clone the `Arc` into a tokio task (or a
+/// blocking-pool thread) and answer the kernel from there, so a slow disk
+/// never holds a FUSE thread — and writes, which only touch RAM, never queue
+/// behind destination I/O.
+pub struct Inner {
     core: Arc<Core>,
     rt: Rt,
     inodes: Mutex<Inodes>,
@@ -124,6 +129,15 @@ pub struct SpillFs {
     next_fh: AtomicU64,
     copy_up_lock: Mutex<()>,
     writeback: bool,
+}
+
+pub struct SpillFs(Arc<Inner>);
+
+impl std::ops::Deref for SpillFs {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -185,7 +199,7 @@ impl Res {
 
 impl SpillFs {
     pub fn new(core: Arc<Core>, rt: Rt, writeback: bool) -> Self {
-        SpillFs {
+        SpillFs(Arc::new(Inner {
             core,
             rt,
             inodes: Mutex::new(Inodes::new()),
@@ -193,9 +207,39 @@ impl SpillFs {
             next_fh: AtomicU64::new(1),
             copy_up_lock: Mutex::new(()),
             writeback,
-        }
+        }))
     }
 
+    /// Answers the operation from a tokio task. `fut` must not call the
+    /// blocking helpers (`resolve`, `list_union`, `copy_up`...): those use
+    /// `block_on`, which panics inside the runtime.
+    fn spawn_op<F>(&self, op: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use futures::FutureExt;
+        self.rt.spawn(async move {
+            if let Err(p) = std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                note_panic(op, &*p);
+            }
+        });
+    }
+
+    /// Runs a synchronous operation body on the runtime's blocking pool, where
+    /// `block_on` is allowed, freeing the FUSE thread. For the rarer
+    /// operations whose destination work is not worth rewriting as async.
+    fn offload<F>(&self, op: &'static str, f: F)
+    where
+        F: FnOnce(&Inner) + Send + 'static,
+    {
+        let me = self.0.clone();
+        self.rt.spawn_blocking(move || {
+            guard(op, || f(&me));
+        });
+    }
+}
+
+impl Inner {
     fn path(&self, ino: INodeNo) -> Result<String, Errno> {
         let p = {
             let g = self.inodes.lock();
@@ -236,30 +280,39 @@ impl SpillFs {
         self.handles.lock().get(&fh.0).cloned().ok_or(Errno::EBADF)
     }
 
-    /// Finds `rel` in RAM, then on the destinations (cached).
-    fn resolve(&self, rel: &str) -> Result<Res, Errno> {
+    /// `resolve` from RAM and the location cache only. `None` means the
+    /// destinations must be asked (`resolve_dests`).
+    fn resolve_quick(&self, rel: &str) -> Option<Result<Res, Errno>> {
         match self.core.ram.lookup(rel) {
-            Some(Lookup::File(f)) => return Ok(Res::RamFile(f)),
-            Some(Lookup::Dir(d)) => return Ok(Res::RamDir(d)),
+            Some(Lookup::File(f)) => return Some(Ok(Res::RamFile(f))),
+            Some(Lookup::Dir(d)) => return Some(Ok(Res::RamDir(d))),
             None => {}
         }
         let cluster = &self.core.cluster;
         if let Some(loc) = self.core.locs.get(rel) {
             if cluster.is_readable(&loc.dest) {
-                return Ok(Res::Dest(loc));
+                return Some(Ok(Res::Dest(loc)));
             }
         }
         if self.core.locs.is_negative(rel) {
-            return Err(Errno::ENOENT);
+            return Some(Err(Errno::ENOENT));
         }
+        if cluster.readable().is_empty() {
+            return Some(Err(Errno::ENOENT));
+        }
+        None
+    }
+
+    /// Stats `rel` on every readable destination (first match wins) and
+    /// caches the answer.
+    async fn resolve_dests(&self, rel: &str) -> Result<Res, Errno> {
+        let cluster = &self.core.cluster;
         let dests = cluster.readable();
-        if dests.is_empty() {
-            return Err(Errno::ENOENT);
-        }
-        let results = self.rt.block_on(futures::future::join_all(dests.iter().map(|d| {
+        let results = futures::future::join_all(dests.iter().map(|d| {
             let rel = rel.to_string();
             async move { tokio::time::timeout(STAT_TIMEOUT, cluster.stat(d, &rel)).await }
-        })));
+        }))
+        .await;
         let mut incomplete = false;
         for (d, r) in dests.iter().zip(results) {
             match r {
@@ -278,66 +331,94 @@ impl SpillFs {
         Err(Errno::ENOENT)
     }
 
-    /// `resolve` for `open`: a cached destination location older than
-    /// REVALIDATE is confirmed with one stat on that destination, so a file
-    /// deleted or moved behind spillway's back is not opened from the cache.
+    async fn resolve_async(&self, rel: &str) -> Result<Res, Errno> {
+        match self.resolve_quick(rel) {
+            Some(r) => r,
+            None => self.resolve_dests(rel).await,
+        }
+    }
+
+    /// Finds `rel` in RAM, then on the destinations (cached). Blocks: only
+    /// for FUSE threads and the blocking pool, never inside a tokio task.
+    fn resolve(&self, rel: &str) -> Result<Res, Errno> {
+        match self.resolve_quick(rel) {
+            Some(r) => r,
+            None => self.rt.block_on(self.resolve_dests(rel)),
+        }
+    }
+
+    /// A cached destination location `open` must re-check first: older
+    /// than REVALIDATE, so a file deleted or moved behind spillway's back is
+    /// not opened from the cache.
+    fn stale_loc(&self, rel: &str) -> Option<(Loc, Arc<crate::cluster::DestRt>)> {
+        if self.core.ram.lookup(rel).is_some() {
+            return None;
+        }
+        let (loc, age) = self.core.locs.get_aged(rel)?;
+        if age <= REVALIDATE {
+            return None;
+        }
+        let d = self.core.cluster.dest(&loc.dest)?;
+        Some((loc, d))
+    }
+
+    async fn revalidate(&self, rel: &str, loc: &Loc, d: &crate::cluster::DestRt) {
+        match tokio::time::timeout(STAT_TIMEOUT, self.core.cluster.stat(d, rel)).await {
+            Ok(Ok(Some(entry))) => self.core.locs.put(rel, &loc.dest, entry),
+            Ok(Ok(None)) => self.core.locs.invalidate(rel),
+            _ => {} // unreachable now: keep the cached answer, reads will tell
+        }
+    }
+
+    /// `resolve` for `open` (blocking): revalidates a stale cached location.
     fn resolve_fresh(&self, rel: &str) -> Result<Res, Errno> {
-        if self.core.ram.lookup(rel).is_none() {
-            if let Some((loc, age)) = self.core.locs.get_aged(rel) {
-                if age > REVALIDATE {
-                    if let Some(d) = self.core.cluster.dest(&loc.dest) {
-                        // the timer must be created inside the runtime: wrap it in an async block
-                        match self.rt.block_on(async { tokio::time::timeout(STAT_TIMEOUT, self.core.cluster.stat(&d, rel)).await }) {
-                            Ok(Ok(Some(entry))) => self.core.locs.put(rel, &loc.dest, entry),
-                            Ok(Ok(None)) => self.core.locs.invalidate(rel),
-                            _ => {} // unreachable now: keep the cached answer, reads will tell
-                        }
-                    }
-                }
-            }
+        if let Some((loc, d)) = self.stale_loc(rel) {
+            self.rt.block_on(self.revalidate(rel, &loc, &d));
         }
         self.resolve(rel)
     }
 
-    /// Merged directory listing: RAM entries win, then destinations in order.
-    fn list_union(&self, rel: &str) -> Vec<(String, FileType)> {
+    /// Lists `rel` on every readable destination (first destination wins a
+    /// name) and caches the entries and, when every destination answered,
+    /// the listing.
+    async fn list_dests(&self, rel: &str) -> Listing {
+        let cluster = &self.core.cluster;
+        let dests = cluster.readable();
+        let results = futures::future::join_all(dests.iter().map(|d| {
+            let rel = rel.to_string();
+            async move { tokio::time::timeout(LIST_TIMEOUT, cluster.list(d, &rel)).await }
+        }))
+        .await;
+        let mut merged: BTreeMap<String, (String, Entry)> = BTreeMap::new();
+        let mut complete = true;
+        for (d, r) in dests.iter().zip(results) {
+            match r {
+                Ok(Ok(Some(entries))) => {
+                    let id = d.id();
+                    for en in entries {
+                        merged.entry(en.name.clone()).or_insert_with(|| (id.clone(), en));
+                    }
+                }
+                Ok(Ok(None)) => {}
+                _ => complete = false,
+            }
+        }
+        let l: Listing = merged.into_values().collect();
+        for (dest, en) in &l {
+            self.core.locs.put(&join(rel, &en.name), dest, en.clone());
+        }
+        if complete {
+            self.core.locs.put_listing(rel, l.clone());
+        }
+        l
+    }
+
+    /// Merges RAM entries (they win) with a destination listing.
+    fn merge_listing(&self, rel: &str, listing: Listing) -> Vec<(String, FileType)> {
         let mut out: BTreeMap<String, FileType> = BTreeMap::new();
         for (name, is_dir) in self.core.ram.children(rel) {
             out.insert(name, if is_dir { FileType::Directory } else { FileType::RegularFile });
         }
-        let listing = match self.core.locs.listing(rel) {
-            Some(l) => l,
-            None => {
-                let cluster = &self.core.cluster;
-                let dests = cluster.readable();
-                let results = self.rt.block_on(futures::future::join_all(dests.iter().map(|d| {
-                    let rel = rel.to_string();
-                    async move { tokio::time::timeout(LIST_TIMEOUT, cluster.list(d, &rel)).await }
-                })));
-                let mut merged: BTreeMap<String, (String, Entry)> = BTreeMap::new();
-                let mut complete = true;
-                for (d, r) in dests.iter().zip(results) {
-                    match r {
-                        Ok(Ok(Some(entries))) => {
-                            let id = d.id();
-                            for en in entries {
-                                merged.entry(en.name.clone()).or_insert_with(|| (id.clone(), en));
-                            }
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => complete = false,
-                    }
-                }
-                let l: Vec<(String, Entry)> = merged.into_values().collect();
-                for (dest, en) in &l {
-                    self.core.locs.put(&join(rel, &en.name), dest, en.clone());
-                }
-                if complete {
-                    self.core.locs.put_listing(rel, l.clone());
-                }
-                l
-            }
-        };
         for (_, en) in listing {
             out.entry(en.name.clone()).or_insert(if en.kind == Kind::Dir { FileType::Directory } else { FileType::RegularFile });
         }
@@ -347,8 +428,18 @@ impl SpillFs {
         out.into_iter().collect()
     }
 
+    /// Merged directory listing: RAM entries win, then destinations in order.
+    /// Blocks on a listing cache miss.
+    fn list_union(&self, rel: &str) -> Vec<(String, FileType)> {
+        let listing = match self.core.locs.listing(rel) {
+            Some(l) => l,
+            None => self.rt.block_on(self.list_dests(rel)),
+        };
+        self.merge_listing(rel, listing)
+    }
+
     /// Ensures `dir` exists in RAM (it may exist only on destinations).
-    fn ensure_ram_dir(&self, dir: &str, req: &Request) -> Result<(), Errno> {
+    fn ensure_ram_dir(&self, dir: &str, uid: u32, gid: u32) -> Result<(), Errno> {
         if dir.is_empty() || self.core.ram.is_dir(dir) {
             return Ok(());
         }
@@ -356,13 +447,25 @@ impl SpillFs {
             r if r.is_dir() => {
                 let (mode, uid, gid) = match &r {
                     Res::Dest(l) => (l.entry.mode, l.entry.uid, l.entry.gid),
-                    _ => (0o755, req.uid(), req.gid()),
+                    _ => (0o755, uid, gid),
                 };
                 // parents too
-                self.ensure_ram_dir(parent_of(dir), req)?;
+                self.ensure_ram_dir(parent_of(dir), uid, gid)?;
                 self.core.ram.ensure_dir_all(dir, mode, uid, gid).map_err(e)
             }
             _ => Err(Errno::ENOTDIR),
+        }
+    }
+
+    /// True when `ensure_ram_dir(dir)` would answer from RAM and caches only.
+    fn ram_dir_quick(&self, dir: &str) -> bool {
+        if dir.is_empty() || self.core.ram.is_dir(dir) {
+            return true;
+        }
+        match self.resolve_quick(dir) {
+            None => false,
+            Some(Ok(_)) => self.ram_dir_quick(parent_of(dir)),
+            Some(Err(_)) => true,
         }
     }
 
@@ -371,8 +474,8 @@ impl SpillFs {
     }
 
     /// Brings a destination file back into RAM so it can be modified.
-    /// With `empty` (O_TRUNC) nothing is copied.
-    fn copy_up(&self, rel: &str, loc: &Loc, empty: bool, req: &Request) -> Result<(), Errno> {
+    /// With `empty` (O_TRUNC) nothing is copied. Blocks.
+    fn copy_up(&self, rel: &str, loc: &Loc, empty: bool, uid: u32, gid: u32) -> Result<(), Errno> {
         let _g = self.copy_up_lock.lock();
         if self.core.ram.exists_file(rel) {
             return Ok(());
@@ -381,7 +484,7 @@ impl SpillFs {
         if self.core.ram.used() + size > self.hard_limit() {
             return Err(Errno::ENOSPC);
         }
-        self.ensure_ram_dir(parent_of(rel), req)?;
+        self.ensure_ram_dir(parent_of(rel), uid, gid)?;
         let dest = self.core.cluster.dest(&loc.dest).ok_or(Errno::EIO)?;
         let path = self.core.ram.spool_path(rel);
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|er| e(er.raw_os_error().unwrap_or(libc::EIO)))?;
@@ -440,6 +543,74 @@ impl SpillFs {
         let (file, _) = self.core.ram.open(rel, write, trunc).map_err(e)?;
         Ok(self.add_handle(Handle::Ram { rel: Mutex::new(rel.to_string()), file, write }))
     }
+
+    fn reply_entry(&self, rel: &str, res: Result<Res, Errno>, reply: ReplyEntry) {
+        match res {
+            Ok(res) => {
+                let ino = self.inodes.lock().lookup(rel);
+                reply.entry(&TTL, &res.attr(ino), Generation(0));
+            }
+            Err(er) => reply.error(er),
+        }
+    }
+
+    fn reply_attr(&self, ino: INodeNo, res: Result<Res, Errno>, reply: ReplyAttr) {
+        match res {
+            Ok(res) => reply.attr(&TTL, &res.attr(ino.0)),
+            Err(er) => reply.error(er),
+        }
+    }
+
+    /// Finishes a read-only `open` once `rel` is resolved (no blocking).
+    fn reply_open_ro(&self, rel: String, res: Result<Res, Errno>, trunc: bool, reply: ReplyOpen) {
+        match res {
+            Ok(Res::RamFile(_)) => match self.open_ram(&rel, false, trunc) {
+                Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+                Err(er) => reply.error(er),
+            },
+            Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
+                let fh = self.add_handle(Handle::Dest { dest: loc.dest, rel, size: loc.entry.size, cache: Mutex::new(None) });
+                // files on destinations are immutable: let the kernel keep their pages
+                reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
+            }
+            Ok(_) => reply.error(Errno::EISDIR),
+            Err(er) => reply.error(er),
+        }
+    }
+
+    /// Finishes `opendir` with the destination listing in hand (no blocking).
+    fn reply_opendir(&self, ino: INodeNo, rel: &str, dest_listing: Listing, reply: ReplyOpen) {
+        let listing = self.merge_listing(rel, dest_listing);
+        let inodes = self.inodes.lock();
+        let parent_ino = if rel.is_empty() { 1 } else { inodes.peek(parent_of(rel)).unwrap_or(1) };
+        let mut entries = vec![(ino.0, FileType::Directory, ".".to_string()), (parent_ino, FileType::Directory, "..".to_string())];
+        for (name, kind) in listing {
+            let child = join(rel, &name);
+            // readdir inode numbers are informational; avoid allocating table entries for them
+            let i = inodes.peek(&child).unwrap_or_else(|| synthetic_ino(&child));
+            entries.push((i, kind, name));
+        }
+        drop(inodes);
+        let fh = self.add_handle(Handle::Dir { entries });
+        reply.opened(fh, FopenFlags::empty());
+    }
+
+    /// Reads from a destination, following the file if it moved to another
+    /// destination behind our back. Async: never blocks a thread.
+    async fn read_dest(&self, dest: &str, rel: &str, offset: u64, len: u32) -> Result<Bytes, Errno> {
+        let d = self.core.cluster.dest(dest).ok_or(Errno::EIO)?;
+        let mut res = self.core.cluster.read(&d, rel, offset, len).await;
+        if matches!(res, Err(NodeError::NotFound)) {
+            // gone from that destination behind our back: maybe it lives elsewhere now
+            self.core.locs.invalidate(rel);
+            if let Ok(Res::Dest(loc)) = self.resolve_async(rel).await {
+                if let Some(d2) = self.core.cluster.dest(&loc.dest).filter(|_| loc.dest != dest) {
+                    res = self.core.cluster.read(&d2, rel, offset, len).await;
+                }
+            }
+        }
+        res.map_err(|er| e(er.errno()))
+    }
 }
 
 /// Filesystem operations that panicked (and answered EIO) since start.
@@ -452,15 +623,20 @@ fn fault_name() -> Option<&'static str> {
     NAME.get_or_init(|| std::env::var("SPILLWAY_FAULT_PANIC_NAME").ok().filter(|s| !s.is_empty())).as_deref()
 }
 
+fn note_panic(op: &'static str, p: &(dyn std::any::Any + Send)) {
+    FS_PANICS.fetch_add(1, Ordering::Relaxed);
+    let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+    tracing::error!(op, panic = %msg, "filesystem operation panicked; answered EIO");
+}
+
 /// Runs one filesystem operation. A panic in a FUSE thread would end the
 /// whole session (the mount vanishes and every writer fails), so it is caught
 /// here: the operation answers EIO (fuser replies EIO for an unsent reply) and
-/// the mount keeps serving.
+/// the mount keeps serving. Tasks spawned with `spawn_op`/`offload` are
+/// guarded the same way.
 fn guard(op: &'static str, f: impl FnOnce()) {
     if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        FS_PANICS.fetch_add(1, Ordering::Relaxed);
-        let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-        tracing::error!(op, panic = %msg, "filesystem operation panicked; answered EIO");
+        note_panic(op, &*p);
     }
 }
 
@@ -489,12 +665,15 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            match self.resolve(&rel) {
-                Ok(res) => {
-                    let ino = self.inodes.lock().lookup(&rel);
-                    reply.entry(&TTL, &res.attr(ino), Generation(0));
+            match self.resolve_quick(&rel) {
+                Some(res) => self.reply_entry(&rel, res, reply),
+                None => {
+                    let me = self.0.clone();
+                    self.spawn_op("lookup", async move {
+                        let res = me.resolve_dests(&rel).await;
+                        me.reply_entry(&rel, res, reply);
+                    });
                 }
-                Err(er) => reply.error(er),
             }
         })
     }
@@ -511,9 +690,15 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            match self.resolve(&rel) {
-                Ok(res) => reply.attr(&TTL, &res.attr(ino.0)),
-                Err(er) => reply.error(er),
+            match self.resolve_quick(&rel) {
+                Some(res) => self.reply_attr(ino, res, reply),
+                None => {
+                    let me = self.0.clone();
+                    self.spawn_op("getattr", async move {
+                        let res = me.resolve_dests(&rel).await;
+                        me.reply_attr(ino, res, reply);
+                    });
+                }
             }
         })
     }
@@ -545,46 +730,57 @@ impl Filesystem for SpillFs {
                 TimeOrNow::SpecificTime(t) => t,
                 TimeOrNow::Now => SystemTime::now(),
             });
-            let mut res = match self.resolve(&rel) {
-                Ok(r) => r,
-                Err(er) => return reply.error(er),
-            };
-            if let Res::Dest(loc) = &res {
-                if loc.entry.kind == Kind::File && (size.is_some() || mode.is_some() || uid.is_some() || gid.is_some()) {
-                    // modifying a file that already moved: bring it back to RAM
-                    if let Err(er) = self.copy_up(&rel, &loc.clone(), size == Some(0), req) {
-                        return reply.error(er);
+            let (ruid, rgid) = (req.uid(), req.gid());
+            // RAM entries answer here; anything that may touch a destination
+            // (stat, copy-up) runs off the FUSE thread
+            let quick = matches!(self.resolve_quick(&rel), Some(Ok(Res::RamFile(_) | Res::RamDir(_))) | Some(Err(_)));
+            let body = move |me: &Inner| {
+                let mut res = match me.resolve(&rel) {
+                    Ok(r) => r,
+                    Err(er) => return reply.error(er),
+                };
+                if let Res::Dest(loc) = &res {
+                    if loc.entry.kind == Kind::File && (size.is_some() || mode.is_some() || uid.is_some() || gid.is_some()) {
+                        // modifying a file that already moved: bring it back to RAM
+                        if let Err(er) = me.copy_up(&rel, &loc.clone(), size == Some(0), ruid, rgid) {
+                            return reply.error(er);
+                        }
+                        res = match me.resolve(&rel) {
+                            Ok(r) => r,
+                            Err(er) => return reply.error(er),
+                        };
                     }
-                    res = match self.resolve(&rel) {
-                        Ok(r) => r,
-                        Err(er) => return reply.error(er),
-                    };
                 }
-            }
-            match res {
-                Res::RamFile(_) => {
-                    if let Some(sz) = size {
-                        if let Err(er) = self.core.ram.truncate(&rel, sz, self.hard_limit()) {
-                            return reply.error(e(er));
+                match res {
+                    Res::RamFile(_) => {
+                        if let Some(sz) = size {
+                            if let Err(er) = me.core.ram.truncate(&rel, sz, me.hard_limit()) {
+                                return reply.error(e(er));
+                            }
+                        }
+                        match me.core.ram.set_attrs(&rel, mode, uid, gid, mtime) {
+                            Ok(f) => reply.attr(&TTL, &Res::RamFile(f).attr(ino.0)),
+                            Err(er) => reply.error(e(er)),
                         }
                     }
-                    match self.core.ram.set_attrs(&rel, mode, uid, gid, mtime) {
-                        Ok(f) => reply.attr(&TTL, &Res::RamFile(f).attr(ino.0)),
+                    Res::RamDir(_) => match me.core.ram.set_dir_attrs(&rel, mode, uid, gid) {
+                        Ok(d) => reply.attr(&TTL, &Res::RamDir(d).attr(ino.0)),
                         Err(er) => reply.error(e(er)),
+                    },
+                    // timestamps on files/dirs living on destinations are accepted as no-ops
+                    r @ Res::Dest(_) => {
+                        if mode.is_some() || uid.is_some() || gid.is_some() {
+                            reply.error(Errno::EROFS)
+                        } else {
+                            reply.attr(&TTL, &r.attr(ino.0))
+                        }
                     }
                 }
-                Res::RamDir(_) => match self.core.ram.set_dir_attrs(&rel, mode, uid, gid) {
-                    Ok(d) => reply.attr(&TTL, &Res::RamDir(d).attr(ino.0)),
-                    Err(er) => reply.error(e(er)),
-                },
-                // timestamps on files/dirs living on destinations are accepted as no-ops
-                r @ Res::Dest(_) => {
-                    if mode.is_some() || uid.is_some() || gid.is_some() {
-                        reply.error(Errno::EROFS)
-                    } else {
-                        reply.attr(&TTL, &r.attr(ino.0))
-                    }
-                }
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("setattr", body)
             }
         })
     }
@@ -595,19 +791,28 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            if self.resolve(&rel).is_ok() {
-                return reply.error(Errno::EEXIST);
-            }
-            if let Err(er) = self.ensure_ram_dir(parent_of(&rel), req) {
-                return reply.error(er);
-            }
-            match self.core.ram.mkdir(&rel, mode & !umask, req.uid(), req.gid()) {
-                Ok(d) => {
-                    self.core.locs.invalidate(&rel);
-                    let ino = self.inodes.lock().lookup(&rel);
-                    reply.entry(&TTL, &Res::RamDir(d).attr(ino), Generation(0));
+            let (uid, gid) = (req.uid(), req.gid());
+            let quick = self.resolve_quick(&rel).is_some() && self.ram_dir_quick(parent_of(&rel));
+            let body = move |me: &Inner| {
+                if me.resolve(&rel).is_ok() {
+                    return reply.error(Errno::EEXIST);
                 }
-                Err(er) => reply.error(e(er)),
+                if let Err(er) = me.ensure_ram_dir(parent_of(&rel), uid, gid) {
+                    return reply.error(er);
+                }
+                match me.core.ram.mkdir(&rel, mode & !umask, uid, gid) {
+                    Ok(d) => {
+                        me.core.locs.invalidate(&rel);
+                        let ino = me.inodes.lock().lookup(&rel);
+                        reply.entry(&TTL, &Res::RamDir(d).attr(ino), Generation(0));
+                    }
+                    Err(er) => reply.error(e(er)),
+                }
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("mkdir", body)
             }
         })
     }
@@ -618,26 +823,32 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            match self.resolve(&rel) {
-                Ok(Res::RamFile(_)) => match self.core.ram.unlink(&rel) {
+            // deleting a file on a destination (recording cleanup) waits on the disk
+            let quick = match self.resolve_quick(&rel) {
+                Some(Ok(Res::RamFile(f))) => f.origin.is_none(),
+                Some(Ok(Res::RamDir(_))) | Some(Err(_)) => true,
+                _ => false,
+            };
+            let body = move |me: &Inner| match me.resolve(&rel) {
+                Ok(Res::RamFile(_)) => match me.core.ram.unlink(&rel) {
                     Ok(f) => {
-                        self.core.locs.invalidate(&rel);
-                        if let Some(origin) = f.origin.and_then(|o| self.core.cluster.dest(&o)) {
+                        me.core.locs.invalidate(&rel);
+                        if let Some(origin) = f.origin.and_then(|o| me.core.cluster.dest(&o)) {
                             // the copied-up file also has an older copy on disk
-                            let _ = self.rt.block_on(self.core.cluster.delete(&origin, &rel));
+                            let _ = me.rt.block_on(me.core.cluster.delete(&origin, &rel));
                         }
                         reply.ok()
                     }
                     Err(er) => reply.error(e(er)),
                 },
                 Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
-                    if !self.core.cfg.read().mount.allow_delete_on_dest {
+                    if !me.core.cfg.read().mount.allow_delete_on_dest {
                         return reply.error(Errno::EROFS);
                     }
-                    let Some(d) = self.core.cluster.dest(&loc.dest) else { return reply.error(Errno::EIO) };
-                    match self.rt.block_on(self.core.cluster.delete(&d, &rel)) {
+                    let Some(d) = me.core.cluster.dest(&loc.dest) else { return reply.error(Errno::EIO) };
+                    match me.rt.block_on(me.core.cluster.delete(&d, &rel)) {
                         Ok(()) => {
-                            self.core.locs.invalidate(&rel);
+                            me.core.locs.invalidate(&rel);
                             reply.ok()
                         }
                         Err(er) => reply.error(e(er.errno())),
@@ -645,6 +856,11 @@ impl Filesystem for SpillFs {
                 }
                 Ok(_) => reply.error(Errno::EISDIR),
                 Err(er) => reply.error(er),
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("unlink", body)
             }
         })
     }
@@ -655,31 +871,34 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            match self.resolve(&rel) {
-                Ok(r) if !r.is_dir() => return reply.error(Errno::ENOTDIR),
-                Err(er) => return reply.error(er),
-                _ => {}
-            }
-            // the directory must be empty everywhere, and must not exist on a destination
-            if !self.list_union(&rel).is_empty() {
-                return reply.error(Errno::ENOTEMPTY);
-            }
-            self.core.locs.invalidate(&rel);
-            let on_dest = {
-                let cluster = &self.core.cluster;
-                let dests = cluster.readable();
-                self.rt
-                    .block_on(futures::future::join_all(dests.iter().map(|d| cluster.stat(d, &rel))))
-                    .into_iter()
-                    .any(|r| matches!(r, Ok(Some(_))))
-            };
-            if on_dest {
-                return reply.error(Errno::EROFS);
-            }
-            match self.core.ram.rmdir(&rel) {
-                Ok(()) => reply.ok(),
-                Err(er) => reply.error(e(er)),
-            }
+            // always asks every destination: off the FUSE thread
+            self.offload("rmdir", move |me: &Inner| {
+                match me.resolve(&rel) {
+                    Ok(r) if !r.is_dir() => return reply.error(Errno::ENOTDIR),
+                    Err(er) => return reply.error(er),
+                    _ => {}
+                }
+                // the directory must be empty everywhere, and must not exist on a destination
+                if !me.list_union(&rel).is_empty() {
+                    return reply.error(Errno::ENOTEMPTY);
+                }
+                me.core.locs.invalidate(&rel);
+                let on_dest = {
+                    let cluster = &me.core.cluster;
+                    let dests = cluster.readable();
+                    me.rt
+                        .block_on(futures::future::join_all(dests.iter().map(|d| cluster.stat(d, &rel))))
+                        .into_iter()
+                        .any(|r| matches!(r, Ok(Some(_))))
+                };
+                if on_dest {
+                    return reply.error(Errno::EROFS);
+                }
+                match me.core.ram.rmdir(&rel) {
+                    Ok(()) => reply.ok(),
+                    Err(er) => reply.error(e(er)),
+                }
+            });
         })
     }
 
@@ -692,29 +911,38 @@ impl Filesystem for SpillFs {
                 (Ok(a), Ok(b)) => (a, b),
                 (Err(er), _) | (_, Err(er)) => return reply.error(er),
             };
-            match self.resolve(&from) {
-                Ok(Res::RamFile(_)) => {}
-                Ok(Res::Dest(l)) if l.entry.kind == Kind::File => return reply.error(Errno::EROFS),
-                Ok(_) => return reply.error(Errno::EXDEV),
-                Err(er) => return reply.error(er),
-            }
-            match self.resolve(&to) {
-                Ok(Res::Dest(_)) => return reply.error(Errno::EROFS),
-                Ok(r) if r.is_dir() => return reply.error(Errno::EISDIR),
-                _ => {}
-            }
-            if let Err(er) = self.ensure_ram_dir(parent_of(&to), req) {
-                return reply.error(er);
-            }
-            match self.core.ram.rename(&from, &to) {
-                Ok(()) => {
-                    self.inodes.lock().rename(&from, &to);
-                    self.update_handles_rel(&from, &to);
-                    self.core.locs.invalidate(&from);
-                    self.core.locs.invalidate(&to);
-                    reply.ok()
+            let (uid, gid) = (req.uid(), req.gid());
+            let quick = self.resolve_quick(&from).is_some() && self.resolve_quick(&to).is_some() && self.ram_dir_quick(parent_of(&to));
+            let body = move |me: &Inner| {
+                match me.resolve(&from) {
+                    Ok(Res::RamFile(_)) => {}
+                    Ok(Res::Dest(l)) if l.entry.kind == Kind::File => return reply.error(Errno::EROFS),
+                    Ok(_) => return reply.error(Errno::EXDEV),
+                    Err(er) => return reply.error(er),
                 }
-                Err(er) => reply.error(e(er)),
+                match me.resolve(&to) {
+                    Ok(Res::Dest(_)) => return reply.error(Errno::EROFS),
+                    Ok(r) if r.is_dir() => return reply.error(Errno::EISDIR),
+                    _ => {}
+                }
+                if let Err(er) = me.ensure_ram_dir(parent_of(&to), uid, gid) {
+                    return reply.error(er);
+                }
+                match me.core.ram.rename(&from, &to) {
+                    Ok(()) => {
+                        me.inodes.lock().rename(&from, &to);
+                        me.update_handles_rel(&from, &to);
+                        me.core.locs.invalidate(&from);
+                        me.core.locs.invalidate(&to);
+                        reply.ok()
+                    }
+                    Err(er) => reply.error(e(er)),
+                }
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("rename", body)
             }
         })
     }
@@ -728,27 +956,48 @@ impl Filesystem for SpillFs {
             let acc = flags.0 & libc::O_ACCMODE;
             let write = acc != libc::O_RDONLY;
             let trunc = flags.0 & libc::O_TRUNC != 0;
-            match self.resolve_fresh(&rel) {
-                Ok(Res::RamFile(_)) => match self.open_ram(&rel, write, trunc) {
+            let stale = self.stale_loc(&rel);
+            if !write {
+                // read-only (playback): answer from RAM/cache, or ask the
+                // destination from a task
+                if stale.is_none() {
+                    if let Some(res) = self.resolve_quick(&rel) {
+                        return self.reply_open_ro(rel, res, trunc, reply);
+                    }
+                }
+                let me = self.0.clone();
+                return self.spawn_op("open", async move {
+                    if let Some((loc, d)) = &stale {
+                        me.revalidate(&rel, loc, d).await;
+                    }
+                    let res = me.resolve_async(&rel).await;
+                    me.reply_open_ro(rel, res, trunc, reply);
+                });
+            }
+            let (uid, gid) = (req.uid(), req.gid());
+            // opening a RAM file for writing stays here; a copy-up off the FUSE thread
+            let quick = stale.is_none() && matches!(self.resolve_quick(&rel), Some(Ok(Res::RamFile(_) | Res::RamDir(_)) | Err(_)));
+            let body = move |me: &Inner| match me.resolve_fresh(&rel) {
+                Ok(Res::RamFile(_)) => match me.open_ram(&rel, true, trunc) {
                     Ok(fh) => reply.opened(fh, FopenFlags::empty()),
                     Err(er) => reply.error(er),
                 },
                 Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
-                    if write {
-                        if let Err(er) = self.copy_up(&rel, &loc, trunc, req) {
-                            return reply.error(er);
-                        }
-                        return match self.open_ram(&rel, true, trunc) {
-                            Ok(fh) => reply.opened(fh, FopenFlags::empty()),
-                            Err(er) => reply.error(er),
-                        };
+                    if let Err(er) = me.copy_up(&rel, &loc, trunc, uid, gid) {
+                        return reply.error(er);
                     }
-                    let fh = self.add_handle(Handle::Dest { dest: loc.dest, rel, size: loc.entry.size, cache: Mutex::new(None) });
-                    // files on destinations are immutable: let the kernel keep their pages
-                    reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
+                    match me.open_ram(&rel, true, trunc) {
+                        Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+                        Err(er) => reply.error(er),
+                    }
                 }
                 Ok(_) => reply.error(Errno::EISDIR),
                 Err(er) => reply.error(er),
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("open", body)
             }
         })
     }
@@ -765,43 +1014,54 @@ impl Filesystem for SpillFs {
                 return reply.error(Errno::EACCES);
             }
             let trunc = flags & libc::O_TRUNC != 0;
-            match self.resolve(&rel) {
-                Ok(Res::RamFile(_)) if flags & libc::O_EXCL != 0 => return reply.error(Errno::EEXIST),
-                Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
-                    if flags & libc::O_EXCL != 0 {
-                        return reply.error(Errno::EEXIST);
+            let (uid, gid) = (req.uid(), req.gid());
+            // a new recording is normally known absent (negative cache from
+            // its lookup) and its directory is in RAM: created right here
+            let quick = matches!(self.resolve_quick(&rel), Some(Ok(Res::RamFile(_) | Res::RamDir(_)) | Err(_))) && self.ram_dir_quick(parent_of(&rel));
+            let body = move |me: &Inner| {
+                match me.resolve(&rel) {
+                    Ok(Res::RamFile(_)) if flags & libc::O_EXCL != 0 => return reply.error(Errno::EEXIST),
+                    Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
+                        if flags & libc::O_EXCL != 0 {
+                            return reply.error(Errno::EEXIST);
+                        }
+                        if let Err(er) = me.copy_up(&rel, &loc, trunc, uid, gid) {
+                            return reply.error(er);
+                        }
                     }
-                    if let Err(er) = self.copy_up(&rel, &loc, trunc, req) {
-                        return reply.error(er);
+                    Ok(r) if r.is_dir() => return reply.error(Errno::EISDIR),
+                    _ => {}
+                }
+                if me.core.ram.used() >= me.hard_limit() {
+                    Counters::add(&me.core.stats.c.write_rejected, 1);
+                    return reply.error(Errno::ENOSPC);
+                }
+                if let Err(er) = me.ensure_ram_dir(parent_of(&rel), uid, gid) {
+                    tracing::warn!(file = %rel, ?er, "create: parent directory unavailable");
+                    return reply.error(er);
+                }
+                let existed = me.core.ram.exists_file(&rel);
+                let res = if existed { me.core.ram.open(&rel, true, trunc) } else { me.core.ram.create(&rel, mode & !umask, uid, gid) };
+                match res {
+                    Ok((file, f)) => {
+                        if !existed {
+                            Counters::add(&me.core.stats.c.files_created, 1);
+                        }
+                        me.core.locs.invalidate(&rel);
+                        let ino = me.inodes.lock().lookup(&rel);
+                        let fh = me.add_handle(Handle::Ram { rel: Mutex::new(rel), file, write: true });
+                        reply.created(&TTL, &Res::RamFile(f).attr(ino), Generation(0), fh, FopenFlags::empty());
+                    }
+                    Err(er) => {
+                        tracing::warn!(file = %rel, errno = er, existed, "create failed in RAM");
+                        reply.error(e(er))
                     }
                 }
-                Ok(r) if r.is_dir() => return reply.error(Errno::EISDIR),
-                _ => {}
-            }
-            if self.core.ram.used() >= self.hard_limit() {
-                Counters::add(&self.core.stats.c.write_rejected, 1);
-                return reply.error(Errno::ENOSPC);
-            }
-            if let Err(er) = self.ensure_ram_dir(parent_of(&rel), req) {
-                tracing::warn!(file = %rel, ?er, "create: parent directory unavailable");
-                return reply.error(er);
-            }
-            let existed = self.core.ram.exists_file(&rel);
-            let res = if existed { self.core.ram.open(&rel, true, trunc) } else { self.core.ram.create(&rel, mode & !umask, req.uid(), req.gid()) };
-            match res {
-                Ok((file, f)) => {
-                    if !existed {
-                        Counters::add(&self.core.stats.c.files_created, 1);
-                    }
-                    self.core.locs.invalidate(&rel);
-                    let ino = self.inodes.lock().lookup(&rel);
-                    let fh = self.add_handle(Handle::Ram { rel: Mutex::new(rel), file, write: true });
-                    reply.created(&TTL, &Res::RamFile(f).attr(ino), Generation(0), fh, FopenFlags::empty());
-                }
-                Err(er) => {
-                    tracing::warn!(file = %rel, errno = er, existed, "create failed in RAM");
-                    reply.error(e(er))
-                }
+            };
+            if quick {
+                body(&self.0)
+            } else {
+                self.offload("create", body)
             }
         })
     }
@@ -827,7 +1087,7 @@ impl Filesystem for SpillFs {
                     Counters::add(&self.core.stats.c.read_ram_bytes, got as u64);
                     reply.data(&buf[..got]);
                 }
-                Handle::Dest { dest, rel, size: fsize, cache } => {
+                Handle::Dest { size: fsize, cache, .. } => {
                     if offset >= *fsize {
                         return reply.data(&[]);
                     }
@@ -843,27 +1103,22 @@ impl Filesystem for SpillFs {
                             }
                         }
                     }
-                    let Some(d) = self.core.cluster.dest(dest) else { return reply.error(Errno::EIO) };
+                    // read-ahead miss: the disk answers from a task, the FUSE thread moves on
                     let len = size.max(READAHEAD);
-                    let mut res = self.rt.block_on(self.core.cluster.read(&d, rel, offset, len));
-                    if matches!(res, Err(NodeError::NotFound)) {
-                        // gone from that destination behind our back: maybe it lives elsewhere now
-                        self.core.locs.invalidate(rel);
-                        if let Ok(Res::Dest(loc)) = self.resolve(rel) {
-                            if let Some(d2) = self.core.cluster.dest(&loc.dest).filter(|_| loc.dest != *dest) {
-                                res = self.rt.block_on(self.core.cluster.read(&d2, rel, offset, len));
+                    let me = self.0.clone();
+                    let h = h.clone();
+                    self.spawn_op("read", async move {
+                        let Handle::Dest { dest, rel, cache, .. } = &*h else { return reply.error(Errno::EBADF) };
+                        match me.read_dest(dest, rel, offset, len).await {
+                            Ok(data) => {
+                                let n = ((want_end - offset) as usize).min(data.len());
+                                Counters::add(&me.core.stats.c.read_dest_bytes, n as u64);
+                                reply.data(&data[..n]);
+                                *cache.lock() = Some((offset, data));
                             }
+                            Err(er) => reply.error(er),
                         }
-                    }
-                    match res {
-                        Ok(data) => {
-                            let n = ((want_end - offset) as usize).min(data.len());
-                            Counters::add(&self.core.stats.c.read_dest_bytes, n as u64);
-                            reply.data(&data[..n]);
-                            *cache.lock() = Some((offset, data));
-                        }
-                        Err(er) => reply.error(e(er.errno())),
-                    }
+                    });
                 }
                 Handle::Dir { .. } => reply.error(Errno::EISDIR),
             }
@@ -938,28 +1193,31 @@ impl Filesystem for SpillFs {
                 Ok(r) => r,
                 Err(er) => return reply.error(er),
             };
-            match self.resolve(&rel) {
-                Ok(r) if r.is_dir() => {}
-                Ok(_) => return reply.error(Errno::ENOTDIR),
-                Err(er) => return reply.error(er),
+            match self.resolve_quick(&rel) {
+                Some(Err(er)) => return reply.error(er),
+                Some(Ok(r)) if !r.is_dir() => return reply.error(Errno::ENOTDIR),
+                Some(Ok(_)) => {
+                    if let Some(l) = self.core.locs.listing(&rel) {
+                        return self.reply_opendir(ino, &rel, l, reply);
+                    }
+                }
+                None => {}
             }
-            let parent_ino = if rel.is_empty() { 1 } else { self.inodes.lock().peek(parent_of(&rel)).unwrap_or(1) };
-            let mut entries = vec![(ino.0, FileType::Directory, ".".to_string()), (parent_ino, FileType::Directory, "..".to_string())];
-            let inodes = self.inodes.lock();
-            let listing = {
-                drop(inodes);
-                self.list_union(&rel)
-            };
-            let inodes = self.inodes.lock();
-            for (name, kind) in listing {
-                let child = join(&rel, &name);
-                // readdir inode numbers are informational; avoid allocating table entries for them
-                let i = inodes.peek(&child).unwrap_or_else(|| synthetic_ino(&child));
-                entries.push((i, kind, name));
-            }
-            drop(inodes);
-            let fh = self.add_handle(Handle::Dir { entries });
-            reply.opened(fh, FopenFlags::empty());
+            // listing (or stat) on the destinations: from a task (playback
+            // browsing 24 h of segments must not hold the FUSE threads)
+            let me = self.0.clone();
+            self.spawn_op("opendir", async move {
+                match me.resolve_async(&rel).await {
+                    Ok(r) if r.is_dir() => {}
+                    Ok(_) => return reply.error(Errno::ENOTDIR),
+                    Err(er) => return reply.error(er),
+                }
+                let listing = match me.core.locs.listing(&rel) {
+                    Some(l) => l,
+                    None => me.list_dests(&rel).await,
+                };
+                me.reply_opendir(ino, &rel, listing, reply);
+            });
         })
     }
 

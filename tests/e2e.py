@@ -650,6 +650,73 @@ def s_remote_node():
     return f"{len(on_d3)} files on remote node; survived SIGSTOP and SIGKILL ({len(files) + len(files2)} files during faults)"
 
 
+def s_slow_reads():
+    """Playback stuck on a destination (more readers than FUSE threads) must not stall the recorder."""
+    start_node()
+    api("/api/destinations", "POST", {"id": "d3", "node": "node-b", "path": f"{LAB}/d3", "expect_mount": True, "weight": 50})
+    wait(lambda: dest(ov(), "d3")["status"] == "healthy", 10, "remote d3 healthy")
+    c = cam()
+    data = fixture("faststart.mp4")
+    rels = [rec_path(c, 96000 + i) for i in range(160)]
+    for r in rels:
+        write(r, data)
+    wait(lambda: all_moved(), 60, "moved incl. remote")
+    on_d3 = [r for r in rels if "d3" in where(r)][:48]
+    check(len(on_d3) >= 24, f"enough files on the remote node ({len(on_d3)})")
+
+    # the recorder's segment is open before playback starts (its directory is in RAM)
+    w = cam()
+    seg = f"{MNT}/{rec_path(w, 97000)}"
+    os.makedirs(os.path.dirname(seg), exist_ok=True)
+    rec = open(seg, "wb")
+    rec.write(data[:65536])
+    rec.flush()
+    os.fsync(rec.fileno())
+
+    sh("sync; echo 3 > /proc/sys/vm/drop_caches")  # the pages written through the mount are still cached
+    node_proc.send_signal(signal.SIGSTOP)  # the "disk" stops answering
+    got, rerr = {}, []
+
+    def reader(r):
+        try:
+            with open(f"{MNT}/{r}", "rb") as f:
+                got[r] = f.read(65536)
+        except OSError as er:
+            rerr.append(f"{r}: {er}")
+
+    readers = [threading.Thread(target=reader, args=(r,), daemon=True) for r in on_d3]
+    for t in readers:
+        t.start()
+    time.sleep(0.5)
+    stuck = sum(1 for t in readers if t.is_alive())
+    lat = []
+    t_end = time.time() + 2.5
+    off = 65536
+    while time.time() < t_end:  # the recorder keeps writing; fsync makes each chunk reach spillway
+        t0 = time.time()
+        rec.write(data[off % len(data):][:65536] or data[:65536])
+        rec.flush()
+        os.fsync(rec.fileno())
+        lat.append(time.time() - t0)
+        off += 65536
+    rec.close()
+    node_proc.send_signal(signal.SIGCONT)
+    for t in readers:
+        t.join(30)
+    worst = max(lat)
+    check(stuck > 0, "readers were really waiting on the frozen node")
+    check(worst < 0.5, f"recorder writes stalled {worst:.2f}s behind reads of a frozen destination ({len(lat)} chunks)")
+    check(not any(t.is_alive() for t in readers), "readers finished after the node came back")
+    ok = [r for r in on_d3 if got.get(r) == data[:65536]]
+    check(len(ok) + len(rerr) == len(on_d3), "every reader answered")
+    wait(lambda: dest(ov(), "d3")["status"] == "healthy", 15, "node back")
+    wait(lambda: all_moved(), 60, "recorder segment drained")
+    api("/api/destinations/d3", "DELETE")
+    stop_node()
+    wipe_dests()
+    return f"{stuck}/{len(on_d3)} readers stuck on frozen node; {len(lat)} write+fsync, worst {worst * 1000:.0f} ms; {len(ok)} reads ok, {len(rerr)} EIO"
+
+
 def s_remote_reenable():
     """Disable + quick re-enable of a remote destination: nothing is sent before the node confirms it, no failures."""
     start_node()
@@ -1121,6 +1188,7 @@ SCENARIOS = [
     ("hardlimit", s_hard_limit),
     ("remote", s_remote_node),
     ("reenable", s_remote_reenable),
+    ("slowreads", s_slow_reads),
     ("burstmoved", s_burst_moved),
     ("extchanges", s_external_changes),
     ("fspanic", s_fs_panic),
