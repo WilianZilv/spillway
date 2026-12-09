@@ -1,6 +1,6 @@
 [package]
 name = "spillway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "RAM-first FUSE filesystem for video recordings: writes land in RAM, get parsed and load-balanced to disk destinations across a master/node cluster."
 
