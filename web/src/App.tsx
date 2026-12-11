@@ -1,19 +1,18 @@
 import { useEffect, useState } from 'react'
-import { Activity, Bell, Film, Folder, HardDrive, LayoutDashboard, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react'
-import { ThemeProvider, useTheme } from 'next-themes'
-import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
+import { Activity, Bell, Film, Folder, HardDrive, LayoutDashboard, Network, SlidersHorizontal } from 'lucide-react'
+import { ThemeProvider } from 'next-themes'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { Logo, ThemeToggle, TokenDialog } from '@/components/shell'
 import { Empty } from '@/components/spw'
-import { setAuthNeeded, setToken, useAuthNeeded, useLive, type Range } from '@/lib/api'
+import { useLive, type Range } from '@/lib/api'
 import { dur } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Cluster } from '@/pages/Cluster'
 import { Destinations } from '@/pages/Destinations'
 import { Events } from '@/pages/Events'
 import { Files } from '@/pages/Files'
+import { NodePanel } from '@/pages/NodePanel'
 import { Overview } from '@/pages/Overview'
 import { Recordings } from '@/pages/Recordings'
 import { Settings } from '@/pages/Settings'
@@ -32,56 +31,6 @@ type TabId = (typeof TABS)[number]['id']
 const readHash = (): TabId => {
   const h = location.hash.slice(1)
   return (TABS.find((t) => t.id === h)?.id ?? 'overview') as TabId
-}
-
-function Logo() {
-  return (
-    <svg viewBox="0 0 32 32" className="size-8 shrink-0" aria-hidden>
-      <rect width="32" height="32" rx="8" className="fill-brand" />
-      <path d="M7 11h18M7 16h12M7 21h7" stroke="white" strokeWidth="3" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-function ThemeToggle() {
-  const { resolvedTheme, setTheme } = useTheme()
-  const dark = resolvedTheme === 'dark'
-  return (
-    <Button variant="outline" size="icon" onClick={() => setTheme(dark ? 'light' : 'dark')} aria-label="Alternar tema">
-      {dark ? <Sun /> : <Moon />}
-    </Button>
-  )
-}
-
-function TokenDialog({ onDone }: { onDone: () => void }) {
-  const open = useAuthNeeded()
-  const [v, setV] = useState('')
-  return (
-    <Dialog open={open} onOpenChange={() => {}}>
-      <DialogContent showCloseButton={false}>
-        <form
-          className="grid gap-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            setToken(v.trim())
-            setAuthNeeded(false)
-            onDone()
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Acesso ao painel</DialogTitle>
-            <DialogDescription>
-              Este master exige um token (<span className="font-mono">web.token</span>).
-            </DialogDescription>
-          </DialogHeader>
-          <Input type="password" autoFocus value={v} onChange={(e) => setV(e.target.value)} placeholder="Token" autoComplete="current-password" />
-          <DialogFooter>
-            <Button type="submit">Entrar</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
 }
 
 function Shell() {
@@ -177,12 +126,23 @@ function Shell() {
   )
 }
 
+/** The same bundle is served by the master and by every node: /api/role says which panel to show. */
+function useRole(): 'master' | 'node' | null {
+  const [role, setRole] = useState<'master' | 'node' | null>(null)
+  useEffect(() => {
+    fetch('/api/role')
+      .then((r) => (r.ok ? r.json() : { role: 'master' }))
+      .then((d) => setRole(d.role === 'node' ? 'node' : 'master'))
+      .catch(() => setRole('master'))
+  }, [])
+  return role
+}
+
 export default function App() {
+  const role = useRole()
   return (
     <ThemeProvider attribute="class" defaultTheme="system" enableSystem storageKey="spw-theme" disableTransitionOnChange>
-      <TooltipProvider delay={150}>
-        <Shell />
-      </TooltipProvider>
+      <TooltipProvider delay={150}>{role === 'node' ? <NodePanel /> : role === 'master' ? <Shell /> : null}</TooltipProvider>
     </ThemeProvider>
   )
 }

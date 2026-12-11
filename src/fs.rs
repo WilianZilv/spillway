@@ -878,24 +878,40 @@ impl Filesystem for SpillFs {
                     Err(er) => return reply.error(er),
                     _ => {}
                 }
-                // the directory must be empty everywhere, and must not exist on a destination
+                // the directory must be empty everywhere
                 if !me.list_union(&rel).is_empty() {
                     return reply.error(Errno::ENOTEMPTY);
                 }
                 me.core.locs.invalidate(&rel);
-                let on_dest = {
-                    let cluster = &me.core.cluster;
-                    let dests = cluster.readable();
-                    me.rt
-                        .block_on(futures::future::join_all(dests.iter().map(|d| cluster.stat(d, &rel))))
-                        .into_iter()
-                        .any(|r| matches!(r, Ok(Some(_))))
-                };
-                if on_dest {
-                    return reply.error(Errno::EROFS);
+                let cluster = &me.core.cluster;
+                let dests = cluster.readable();
+                let on_dest: Vec<_> = me
+                    .rt
+                    .block_on(futures::future::join_all(dests.iter().map(|d| cluster.stat(d, &rel))))
+                    .into_iter()
+                    .zip(dests.iter())
+                    .filter(|(r, _)| matches!(r, Ok(Some(_))))
+                    .map(|(_, d)| d.clone())
+                    .collect();
+                if !on_dest.is_empty() {
+                    // a directory on a destination goes only when deletes there are allowed
+                    if !me.core.cfg.read().mount.allow_delete_on_dest {
+                        return reply.error(Errno::EROFS);
+                    }
+                    // remove_dir on the node: a directory that gained entries meanwhile stays
+                    let results = me.rt.block_on(futures::future::join_all(on_dest.iter().map(|d| cluster.delete_dir(d, &rel))));
+                    me.core.locs.invalidate(&rel);
+                    if let Some(er) = results.into_iter().find_map(|r| match r {
+                        Ok(()) | Err(NodeError::NotFound) => None,
+                        Err(er) => Some(er),
+                    }) {
+                        return reply.error(e(er.errno()));
+                    }
                 }
                 match me.core.ram.rmdir(&rel) {
                     Ok(()) => reply.ok(),
+                    // only on destinations: already removed above
+                    Err(libc::ENOENT) if !on_dest.is_empty() => reply.ok(),
                     Err(er) => reply.error(e(er)),
                 }
             });

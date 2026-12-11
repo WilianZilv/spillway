@@ -100,7 +100,7 @@ Cada node testa seus destinos a cada 2 s: diretório, `statvfs`, ponto de montag
 
 * `SIGTERM`: desmonta em modo lazy (quem está gravando termina) e continua esvaziando a RAM por `shutdown_flush_secs`.
 * `kill -9` ou crash: o spool é um tmpfs e sobrevive ao processo. No próximo start os arquivos são recuperados e movidos, e um mount FUSE órfão é desmontado.
-* Node reiniciado: temporários parciais (`.spillway/tmp`) são limpos no primeiro teste.
+* Node reiniciado: os temporários parciais dele (`.spillway/tmp/<node>-<master>`) são limpos no primeiro teste. Os de outro master que use a mesma pasta só saem depois de 6 h parados.
 * **Gravações feitas com o spillway fora do ar**: sem o mount, `/videos` é uma pasta comum do disco local e um gravador (MediaMTX, por exemplo) continua escrevendo ali. Antes de montar, o spillway abre essa pasta; o descritor continua enxergando o que fica embaixo do mount. No start e a cada 10 s, arquivos parados há 10 s são puxados para a RAM, seguem o fluxo normal (parse, hooks, balanceamento) e saem do disco local.
 * Um erro interno numa operação do mount responde EIO só àquela chamada e gera um evento no painel; o mount não cai.
 * Cada atribuição de destino tem uma geração. O node a devolve nos testes, e o master só envia arquivos depois de um teste da geração atual. Assim, reativar um destino nunca usa o relatório antigo de um node que já o soltou.
@@ -156,6 +156,19 @@ sudo systemctl enable --now spillway-node
 
 O node aparece no painel (**Cluster**). Em **Destinos → Adicionar destino**, escolha o node e o caminho naquele servidor.
 
+### Um node para vários masters
+
+Cada servidor de gravação tem o seu master (o mount e a RAM ficam onde o gravador escreve). Um storage atende todos com um node só:
+
+```bash
+SPILLWAY_MASTER=http://10.0.0.5:7070,http://10.0.0.6:7070
+SPILLWAY_TOKEN=token-do-primeiro,token-do-segundo   # ou um token só para todos
+```
+
+* Cada master tem destinos, token e testes próprios no node. O primeiro fala com o node na URL de `advertise`; o k-ésimo em `<advertise>/m/k`, que o node informa sozinho no heartbeat.
+* Dois masters podem usar **a mesma pasta**: cada um enxerga os arquivos do outro no próprio mount (uma câmera que troca de servidor mantém o histórico). Temporários e o arquivo de teste são separados por master, então um não apaga a cópia em andamento do outro.
+* Com pastas separadas, cada master só vê o que gravou.
+
 ## Painel
 
 `http://<master>:7070` (React + shadcn/ui, embutido no binário, ao vivo via SSE):
@@ -174,7 +187,7 @@ Desenvolvimento do painel: `cd web && SPILLWAY_MASTER=http://localhost:7070 pnpm
 
 ```bash
 cargo test --release                 # unitários
-sudo python3 tests/e2e.py            # 25 cenários end-to-end com mount real
+sudo python3 tests/e2e.py            # 28 cenários end-to-end com mount real
 ```
 
 Os cenários E2E rodam como root no Linux (precisam de `fuse3`, `python3` e `ffmpeg`) e usam três filesystems ext4 em loop como destinos e um node remoto real. Usam o binário de `target/release`; `SPILLWAY_BIN` aponta para outro.
@@ -192,6 +205,8 @@ Os cenários E2E rodam como root no Linux (precisam de `fuse3`, `python3` e `ffm
 | hardlimit | ENOSPC no limite rígido, memória do host protegida |
 | remote | node remoto: leitura via HTTP, `SIGSTOP` (travado) e `SIGKILL`, sem erro para quem grava |
 | reenable | destino remoto desativado e reativado em vários pontos do heartbeat: nada é enviado antes do node confirmar, zero falhas |
+| rmdirdest | `rm -r` de uma pasta de dia espalhada pelos destinos (um deles só leitura): sai de todos; pasta com arquivo não sai |
+| twomasters | um node atende dois masters na mesma pasta: o segundo master entra com o primeiro gravando, zero falhas, cada mount lê os arquivos do outro |
 | burstmoved | 3000 arquivos em 8 s com node remoto e hook moved: nenhum destino cai, nenhuma escrita espera mais que 1,5 s |
 | fspanic | erro interno (panic) numa operação do mount vira EIO só naquela chamada; o mount segue no ar |
 | underlay | mount fora, o gravador escreve na pasta local embaixo dele: ao voltar, os arquivos são resgatados e movidos |

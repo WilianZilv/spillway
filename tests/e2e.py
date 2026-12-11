@@ -11,6 +11,7 @@ the raw destination disks) and on the master's API. Usage:
     python3 tests/e2e.py              # all scenarios
     python3 tests/e2e.py basic thief  # selected scenarios
 """
+import errno
 import hashlib
 import json
 import os
@@ -253,11 +254,20 @@ def fresh_lab(thief_gb=1.0):
     start_master(thief_gb)
 
 
-def start_node(dest_dir="d3"):
+def parts_left(d):
+    """Partial transfers left under <dest>/.spillway/tmp (any master's subdir)."""
+    out = []
+    for root, _, names in os.walk(f"{LAB}/{d}/.spillway/tmp"):
+        out += [os.path.join(root, n) for n in names if n.endswith(".part")]
+    return out
+
+
+def start_node(dest_dir="d3", masters=(API,)):
     global node_proc
     log = open(f"{LAB}/e2e-node.log", "ab")
+    margs = [a for m in masters for a in ("--master", m)]
     node_proc = subprocess.Popen(
-        [BIN, "node", "--id", "node-b", "--master", API, "--token", TOKEN, "--listen", "127.0.0.1:7071", "--advertise", NODE_API],
+        [BIN, "node", "--id", "node-b", *margs, "--token", TOKEN, "--listen", "127.0.0.1:7071", "--advertise", NODE_API],
         stdout=log, stderr=log, start_new_session=True,
     )
     wait(lambda: any(n["id"] == "node-b" and n["online"] for n in ov()["nodes"]), 10, "node-b online")
@@ -642,12 +652,150 @@ def s_remote_node():
     files2, errors2 = run_with_traffic(crash, delay=0.1)
     check(not errors2, f"writers saw errors: {errors2[:3]}")
     verify_all(files2, "node crash")
-    leftovers = os.listdir(f"{LAB}/d3/.spillway/tmp") if os.path.isdir(f"{LAB}/d3/.spillway/tmp") else []
+    leftovers = parts_left("d3")
     check(not leftovers, f"partial transfers cleaned: {leftovers[:3]}")
     api("/api/destinations/d3", "DELETE")
     stop_node()
     wipe_dests()
     return f"{len(on_d3)} files on remote node; survived SIGSTOP and SIGKILL ({len(files) + len(files2)} files during faults)"
+
+
+def s_rmdir_dest():
+    """Retention-style rmtree of a day folder whose files were moved to destinations (local + remote node)."""
+    start_node()
+    api("/api/destinations", "POST", {"id": "d3", "node": "node-b", "path": f"{LAB}/d3", "expect_mount": True, "weight": 50})
+    wait(lambda: dest(ov(), "d3")["status"] == "healthy", 10, "remote d3 healthy")
+    c = cam()
+    data = fixture("progressive.mp4")
+    rels = [rec_path(c, 98000 + i) for i in range(30)]
+    for r in rels:
+        write(r, data)
+    wait(lambda: all_moved(), 30, "moved incl. remote")
+    day = os.path.dirname(rels[0])
+    holders = [d for d in DESTS if os.path.isdir(f"{LAB}/{d}/{day}")]
+    check(len(holders) >= 2 and "d3" in holders, f"day folder spread over destinations ({holders})")
+
+    # deletes on destinations off: the empty folder is refused, files stay
+    api("/api/settings", "PUT", {"mount": {"allow_delete_on_dest": False}})
+    try:
+        shutil.rmtree(f"{MNT}/{day}")
+        check(False, "rmtree must fail with deletes on destinations off")
+    except OSError as e:
+        check(e.errno == errno.EROFS, f"refused with EROFS, got {e}")
+
+    # deletes on: the whole day goes, on every destination; d3 read-only (draining) still deletes
+    api("/api/settings", "PUT", {"mount": {"allow_delete_on_dest": True}})
+    api("/api/destinations/d3", "PATCH", {"draining": True})
+    wait(lambda: dest(ov(), "d3")["status"] == "draining", 10, "d3 draining")
+    shutil.rmtree(f"{MNT}/{day}")
+    check(not os.path.exists(f"{MNT}/{day}"), "day folder gone from the mount")
+    left = [d for d in DESTS if os.path.exists(f"{LAB}/{d}/{day}")]
+    check(not left, f"day folder gone from every destination ({left})")
+    check(os.path.isdir(f"{MNT}/{c}"), "camera folder kept")
+
+    api("/api/destinations/d3", "PATCH", {"draining": False})
+
+    # a folder that still has a file on a destination is not removed
+    keep = rec_path(c, 98100)
+    write(keep, data)
+    wait(lambda: all_moved(), 30, "moved")
+    try:
+        os.rmdir(f"{MNT}/{os.path.dirname(keep)}")
+        check(False, "rmdir of a non-empty folder must fail")
+    except OSError as e:
+        check(e.errno == errno.ENOTEMPTY, f"refused with ENOTEMPTY, got {e}")
+    check(os.path.exists(f"{MNT}/{keep}"), "file kept")
+
+    api("/api/settings", "PUT", {"mount": {"allow_delete_on_dest": False}})
+    api("/api/destinations/d3", "DELETE")
+    stop_node()
+    wipe_dests()
+    return f"day folder removed from {len(holders)} destinations ({', '.join(holders)}), d3 draining"
+
+
+MNT2 = f"{LAB}/videos2"
+SPOOL2 = f"{LAB}/ram2"
+API2 = "http://127.0.0.1:7080"
+
+
+def s_two_masters():
+    """One node serves two masters writing into the same directory: no swept transfers, each mount sees all files."""
+    os.makedirs(MNT2, exist_ok=True)
+    os.makedirs(SPOOL2, exist_ok=True)
+    cfg2 = CONFIG.format(mnt=MNT2, spool=SPOOL2, lab=LAB, token=TOKEN, thief=1.0)
+    cfg2 = cfg2.replace('listen = "127.0.0.1:7070"', 'listen = "127.0.0.1:7080"').replace(f"{LAB}/outbox", f"{LAB}/outbox2")
+    cfg2 = cfg2[: cfg2.index("[[destination]]")]
+    open(f"{LAB}/e2e2.toml", "w").write(cfg2)
+    log = open(f"{LAB}/e2e-master2.log", "ab")
+    m2 = subprocess.Popen([BIN, "master", "-c", f"{LAB}/e2e2.toml"], stdout=log, stderr=log, start_new_session=True)
+    try:
+        wait(lambda: sh(f"mountpoint -q {MNT2} && echo y || echo n") == "y", 15, "second mount up")
+        ov2 = lambda: api("/api/overview", base=API2)  # noqa: E731
+        start_node(masters=(API, API2))
+        wait(lambda: any(n["id"] == "node-b" and n["online"] for n in ov2()["nodes"]), 10, "node-b online on master 2")
+        api("/api/destinations", "POST", {"id": "shared", "node": "node-b", "path": f"{LAB}/d3", "expect_mount": True, "weight": 50}, base=API2)
+        wait(lambda: dest(ov2(), "shared")["status"] == "healthy", 10, "master 2 dest healthy")
+
+        # master 2 writes non-stop; master 1 attaches the same directory meanwhile (its first probe sweeps tmp)
+        data = fixture("progressive.mp4")
+        c2 = cam()
+        stop, written, errors = threading.Event(), [], []
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                rel = rec_path(c2, 99000 + i)
+                try:
+                    p = f"{MNT2}/{rel}"
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    with open(p, "wb") as f:
+                        f.write(data)
+                    written.append(rel)
+                except OSError as e:
+                    errors.append(str(e))
+                i += 1
+                time.sleep(0.02)
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        time.sleep(1.5)
+        api("/api/destinations", "POST", {"id": "d3", "node": "node-b", "path": f"{LAB}/d3", "expect_mount": True, "weight": 50})
+        wait(lambda: dest(ov(), "d3")["status"] == "healthy", 10, "master 1 dest healthy")
+        c1 = cam()
+        mine = [rec_path(c1, 99500 + i) for i in range(20)]
+        for r in mine:
+            write(r, data)
+        time.sleep(2)
+        stop.set()
+        t.join()
+        check(not errors, f"master 2 writers saw errors: {errors[:3]}")
+        wait(lambda: ov2()["ram"]["files"] == 0, 30, "master 2 drained")
+        wait(lambda: all_moved(), 30, "master 1 drained")
+        fails = ov2()["totals"]["move_failures"]
+        check(fails == 0, f"master 2 had {fails} failed transfers (temp files swept?)")
+        check(all(os.path.exists(f"{LAB}/d3/{r}") for r in written), "master 2 files on the shared disk")
+        # each mount sees the other master's files through the shared directory
+        h = md5(data)
+        check(md5(open(f"{MNT}/{written[0]}", "rb").read()) == h, "master 1 reads master 2's file")
+        on_d3 = [r for r in mine if os.path.exists(f"{LAB}/d3/{r}")]
+        check(on_d3, "some master 1 files went to the shared disk")
+        check(md5(open(f"{MNT2}/{on_d3[0]}", "rb").read()) == h, "master 2 reads master 1's file")
+        check(not parts_left("d3"), f"no partial transfers left: {parts_left('d3')[:3]}")
+        tags = os.listdir(f"{LAB}/d3/.spillway/tmp")
+        return f"{len(written)} files from master 2 while master 1 attached, 0 failures; tmp dirs {sorted(tags)}"
+    finally:
+        m2.send_signal(signal.SIGINT)
+        try:
+            m2.wait(30)
+        except subprocess.TimeoutExpired:
+            m2.kill()
+        sh(f"umount -l {MNT2}", check=False)
+        try:
+            api("/api/destinations/d3", "DELETE")
+        except Exception:  # noqa: BLE001
+            pass
+        stop_node()
+        wipe_dests()
 
 
 def s_slow_reads():
@@ -1188,6 +1336,8 @@ SCENARIOS = [
     ("hardlimit", s_hard_limit),
     ("remote", s_remote_node),
     ("reenable", s_remote_reenable),
+    ("rmdirdest", s_rmdir_dest),
+    ("twomasters", s_two_masters),
     ("slowreads", s_slow_reads),
     ("burstmoved", s_burst_moved),
     ("extchanges", s_external_changes),

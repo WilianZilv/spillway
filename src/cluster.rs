@@ -649,6 +649,11 @@ impl Cluster {
     /// `op` names the call that failed, for the event (stat / list / read).
     fn trip_on(&self, d: &DestRt, op: &str, e: &NodeError) {
         let unresponsive = match e {
+            // A listing stats every entry: a big directory on a busy disk can
+            // outlast the timeout while the destination is fine. Failing that
+            // one readdir is enough; taking the destination out of every lookup
+            // would hide its files for the next 5 s.
+            NodeError::Timeout | NodeError::Busy if op == "list" => false,
             NodeError::Timeout | NodeError::Busy => true,
             NodeError::Io(m) => m.starts_with("network"),
             _ => false,
@@ -781,6 +786,29 @@ impl Cluster {
         }
     }
 
+    /// Removes an empty directory from the destination.
+    pub async fn delete_dir(&self, d: &DestRt, rel: &str) -> Result<(), NodeError> {
+        let (id, url) = self.route(d)?;
+        match url {
+            None => self.local.delete_dir(&id, rel).await,
+            Some(u) => {
+                let r = self
+                    .http
+                    .delete(format!("{u}/v1/dest/{id}/dir?path={}", enc(rel)))
+                    .bearer_auth(self.token())
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .map_err(Self::net_err)?;
+                if r.status().is_success() {
+                    Ok(())
+                } else {
+                    Err(Self::remote_err(r).await)
+                }
+            }
+        }
+    }
+
     /// Transfers a spool file into the destination; returns bytes written.
     pub async fn put(&self, d: &DestRt, rel: &str, src: PathBuf, size: u64, attrs: PutAttrs, timeout: Duration) -> Result<u64, NodeError> {
         let (id, url) = self.route(d)?;
@@ -853,6 +881,21 @@ mod tests {
         c.maintain();
         assert_eq!(c.status(&d).0, DestStatus::Healthy);
         assert!(c.pick(None, false, 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn slow_listing_does_not_trip_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cluster();
+        c.apply_dests(&[dcfg("a", dir.path().to_str().unwrap())]);
+        c.local.probe_all_now().await;
+        c.maintain();
+        let d = c.dest("a").unwrap();
+        c.trip_on(&d, "list", &NodeError::Timeout);
+        c.trip_on(&d, "list", &NodeError::Busy);
+        assert_eq!(c.status(&d).0, DestStatus::Healthy);
+        c.trip_on(&d, "stat", &NodeError::Timeout);
+        assert_eq!(c.status(&d).0, DestStatus::Error);
     }
 
     #[tokio::test]

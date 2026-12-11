@@ -586,7 +586,7 @@ fn mime(path: &str) -> &'static str {
 }
 
 /// Static panel files; unknown paths fall back to index.html (client-side routing).
-async fn h_static(uri: axum::http::Uri) -> Response {
+pub(crate) async fn h_static(uri: axum::http::Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let (file, path) = match PANEL.get_file(path) {
         Some(f) if !path.is_empty() => (f, path),
@@ -638,6 +638,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .layer(middleware::from_fn_with_state(core.clone(), auth_mw));
     Router::new()
         .route("/healthz", get(h_health))
+        .route("/api/role", get(|| async { Json(serde_json::json!({ "role": "master" })) }))
         .route("/cluster/heartbeat", post(h_heartbeat))
         .merge(api)
         .fallback(h_static)

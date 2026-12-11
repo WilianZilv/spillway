@@ -22,9 +22,15 @@ export function bytesParts(b: number): [string, string] {
 }
 
 export const rate = (bps: number) => `${bytes(bps, bps >= GiB ? 2 : 1)}/s`
+/** Decimals for an axis tick: one below 10 of its unit (so 1,5 and 2 never both print "2"), none above. */
+function axisDecimals(b: number): number {
+  const unit = b >= TiB ? TiB : b >= GiB ? GiB : b >= MiB ? MiB : b >= KiB ? KiB : 1
+  const v = b / unit
+  return unit === 1 || Number.isInteger(+v.toFixed(1)) ? 0 : v < 10 ? 1 : 0
+}
 /** Compact axis ticks: "750 MiB/s", "1,5 GiB/s". */
-export const rateAxis = (bps: number) => `${bytes(bps, bps >= GiB ? 1 : 0)}/s`
-export const bytesAxis = (b: number) => bytes(b, b >= GiB ? 1 : 0)
+export const rateAxis = (bps: number) => `${bytes(bps, axisDecimals(bps))}/s`
+export const bytesAxis = (b: number) => bytes(b, axisDecimals(b))
 export const num = (n: number) => (+n || 0).toLocaleString('pt-BR')
 
 export function compact(n: number): string {

@@ -36,12 +36,13 @@ enum Cmd {
         /// Unique node id (shown in the panel; destinations are assigned to it).
         #[arg(long, env = "SPILLWAY_NODE_ID")]
         id: String,
-        /// Master base URL, e.g. http://10.0.0.5:7070
-        #[arg(long, env = "SPILLWAY_MASTER")]
-        master: String,
-        /// Cluster token (master's cluster.token).
-        #[arg(long, env = "SPILLWAY_TOKEN")]
-        token: String,
+        /// Master base URL, e.g. http://10.0.0.5:7070. Repeat it (or separate
+        /// with commas) to serve several masters from this node.
+        #[arg(long = "master", env = "SPILLWAY_MASTER", value_delimiter = ',', required = true)]
+        masters: Vec<String>,
+        /// Cluster token (master's cluster.token): one for all masters, or one per master in the same order.
+        #[arg(long = "token", env = "SPILLWAY_TOKEN", value_delimiter = ',', required = true)]
+        tokens: Vec<String>,
         #[arg(long, env = "SPILLWAY_LISTEN", default_value = "0.0.0.0:7071")]
         listen: String,
         /// URL the master uses to reach this node, e.g. http://10.0.0.9:7071
@@ -72,9 +73,9 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().max_blocking_threads(1024).build()?;
     match cli.cmd {
         Cmd::Master { config } => rt.block_on(master::run(config)),
-        Cmd::Node { id, master, token, listen, advertise } => {
+        Cmd::Node { id, masters, tokens, listen, advertise } => {
             anyhow::ensure!(config::valid_id(&id), "invalid node id");
-            rt.block_on(node::run(node::NodeArgs { id, master, token, listen, advertise }))
+            rt.block_on(node::run(node::NodeArgs { id, masters, tokens, listen, advertise }))
         }
         Cmd::Check { config, print } => {
             if !config::check(&config, print)? {
