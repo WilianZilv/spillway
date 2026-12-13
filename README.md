@@ -226,7 +226,7 @@ Os cenários E2E rodam como root no Linux (precisam de `fuse3`, `python3` e `ffm
 
 ```
 src/
-  fs.rs        FUSE: união RAM + destinos, copy-up, read-ahead, writeback cache
+  fs.rs        FUSE: união RAM + destinos, copy-up, read-ahead, direct_io (sem page cache)
   ram.rs       spool e ciclo de vida dos arquivos (fila oldest/largest, thief)
   master.rs    selagem + parse, despachante, transferências, thief, tmpfs, shutdown
   cluster.rs   nodes/destinos, estados, circuit breaker, transporte local/HTTP

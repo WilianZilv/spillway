@@ -36,7 +36,8 @@ pub struct MountCfg {
     pub allowed_extensions: Vec<String>,
     /// Allow deleting files that already live on a destination through the mount.
     pub allow_delete_on_dest: bool,
-    /// Kernel write-back cache: small writes are merged into pages before reaching us.
+    /// Kernel write-back cache: small writes are merged into pages before reaching us. Off by default: files are
+    /// opened with direct I/O (no page cache), which bypasses it anyway.
     pub writeback_cache: bool,
 }
 
@@ -218,7 +219,7 @@ impl Default for MountCfg {
             threads: 16,
             allowed_extensions: vec!["mp4".into(), "m4v".into(), "mov".into()],
             allow_delete_on_dest: false,
-            writeback_cache: true,
+            writeback_cache: false,
         }
     }
 }

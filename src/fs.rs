@@ -33,6 +33,12 @@ use crate::proto::{Entry, Kind, NodeError};
 use crate::ram::{DirInfo, Lookup, RamFile};
 use crate::stats::Counters;
 
+/// How every file is opened through the mount: straight to us, no kernel page cache. The bytes already live in
+/// RAM (the spool is tmpfs) or on a destination with its own cache, so the kernel's copy only doubled them and, as
+/// page cache, was charged to whoever wrote: a recorder writing ~150 MB/s filled its container's memory with pages
+/// nobody reads again, pushing processes into swap. Also overrides the write-back cache for these handles.
+const FILE_OPEN: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+
 const TTL: Duration = Duration::from_secs(1);
 const READAHEAD: u32 = 1024 * 1024;
 const STAT_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -565,13 +571,12 @@ impl Inner {
     fn reply_open_ro(&self, rel: String, res: Result<Res, Errno>, trunc: bool, reply: ReplyOpen) {
         match res {
             Ok(Res::RamFile(_)) => match self.open_ram(&rel, false, trunc) {
-                Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+                Ok(fh) => reply.opened(fh, FILE_OPEN),
                 Err(er) => reply.error(er),
             },
             Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
                 let fh = self.add_handle(Handle::Dest { dest: loc.dest, rel, size: loc.entry.size, cache: Mutex::new(None) });
-                // files on destinations are immutable: let the kernel keep their pages
-                reply.opened(fh, FopenFlags::FOPEN_KEEP_CACHE);
+                reply.opened(fh, FILE_OPEN);
             }
             Ok(_) => reply.error(Errno::EISDIR),
             Err(er) => reply.error(er),
@@ -995,7 +1000,7 @@ impl Filesystem for SpillFs {
             let quick = stale.is_none() && matches!(self.resolve_quick(&rel), Some(Ok(Res::RamFile(_) | Res::RamDir(_)) | Err(_)));
             let body = move |me: &Inner| match me.resolve_fresh(&rel) {
                 Ok(Res::RamFile(_)) => match me.open_ram(&rel, true, trunc) {
-                    Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+                    Ok(fh) => reply.opened(fh, FILE_OPEN),
                     Err(er) => reply.error(er),
                 },
                 Ok(Res::Dest(loc)) if loc.entry.kind == Kind::File => {
@@ -1003,7 +1008,7 @@ impl Filesystem for SpillFs {
                         return reply.error(er);
                     }
                     match me.open_ram(&rel, true, trunc) {
-                        Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+                        Ok(fh) => reply.opened(fh, FILE_OPEN),
                         Err(er) => reply.error(er),
                     }
                 }
@@ -1066,7 +1071,7 @@ impl Filesystem for SpillFs {
                         me.core.locs.invalidate(&rel);
                         let ino = me.inodes.lock().lookup(&rel);
                         let fh = me.add_handle(Handle::Ram { rel: Mutex::new(rel), file, write: true });
-                        reply.created(&TTL, &Res::RamFile(f).attr(ino), Generation(0), fh, FopenFlags::empty());
+                        reply.created(&TTL, &Res::RamFile(f).attr(ino), Generation(0), fh, FILE_OPEN);
                     }
                     Err(er) => {
                         tracing::warn!(file = %rel, errno = er, existed, "create failed in RAM");

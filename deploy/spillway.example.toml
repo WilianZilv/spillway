@@ -22,7 +22,7 @@ allow_other = true               # outros usuários (ex.: o do gravador) acessam
 threads = 16                     # threads FUSE
 allowed_extensions = ["mp4", "m4v", "mov"]   # vazio aceita qualquer extensão
 allow_delete_on_dest = false     # permitir apagar pelo mount arquivos que já estão nos discos
-writeback_cache = true           # o kernel junta escritas pequenas antes de chegarem ao spillway
+writeback_cache = false          # true: o kernel junta escritas pequenas, mas guarda as páginas no page cache do host
 
 [ram]
 spool_dir = "/run/spillway/ram"  # tmpfs onde as escritas caem primeiro
